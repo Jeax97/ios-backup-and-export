@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=iPhone Backup
+GenericName=iPhone backup and explorer
+Comment=Back up an iPhone and browse the contents of its backups
+Exec=iphone-gui
+Icon=iphone-toolkit
+Terminal=false
+Categories=Utility;Archiving;FileTools;
+Keywords=iphone;ios;backup;apple;

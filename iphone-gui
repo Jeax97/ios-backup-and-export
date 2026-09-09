@@ -1,0 +1,929 @@
+#!/usr/bin/env python3
+"""
+iphone-gui - Qt front end for backing up an iPhone on Linux and browsing
+the backups. Wraps libimobiledevice for the device side and iphonelib for
+reading (and decrypting) the backups themselves.
+"""
+
+import os
+import select
+import signal
+import sqlite3
+import subprocess
+import sys
+import plistlib
+from datetime import datetime
+from pathlib import Path
+
+# find iphonelib.py: next to this script (git checkout) or under <prefix>/lib
+_here = Path(__file__).resolve()
+for _p in (_here.parent, _here.parent.parent / "lib" / "iphone-toolkit",
+           Path("/usr/lib/iphone-toolkit"), Path("/usr/local/lib/iphone-toolkit"),
+           Path.home() / ".local/lib/iphone-toolkit"):
+    if (_p / "iphonelib.py").exists():
+        sys.path.insert(0, str(_p))
+        break
+
+try:
+    from PySide6.QtCore import Qt, QThread, QTimer, Signal  # noqa: E402
+except ImportError:
+    sys.exit("iphone-gui needs PySide6.\n"
+             "  Arch/CachyOS:  sudo pacman -S pyside6\n"
+             "  Debian/Ubuntu: sudo apt install python3-pyside6\n"
+             "  Fedora:        sudo dnf install python3-pyside6\n"
+             "The command-line tools (iphone-backup, iphone-explore) work without it.")
+from PySide6.QtGui import QFont, QIcon, QPixmap  # noqa: E402
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+    QSizePolicy, QSplitter, QStackedWidget, QTabWidget, QTableWidget, QTableWidgetItem,
+    QTextBrowser, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+
+from iphonelib import (APPLE_EPOCH, Backup, BackupError, attributed_text,  # noqa: E402
+                       CONFIG, discover, human, is_backup, remember_password)
+
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tiff", ".ico"}
+
+
+def sh(argv, timeout=10):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def backup_dir():
+    if CONFIG.exists():
+        for line in CONFIG.read_text().splitlines():
+            if line.strip().startswith("BACKUP_DIR="):
+                return Path(os.path.expandvars(
+                    line.split("=", 1)[1].strip().strip('"'))).expanduser()
+    return Path.home() / "Backups" / "iPhone"
+
+
+def set_backup_dir(path):
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text(f'# where backups are written / looked for\nBACKUP_DIR="{path}"\n')
+
+
+# --------------------------------------------------------------------------
+# workers
+# --------------------------------------------------------------------------
+
+class Proc(QThread):
+    """Runs a command on a pty so progress and password prompts both work."""
+    line = Signal(str)
+    pct = Signal(int)
+    finished_rc = Signal(int)
+
+    def __init__(self, argv, answers=None, parent=None):
+        super().__init__(parent)
+        self.argv, self.answers = argv, list(answers or [])
+        self.proc = None
+
+    def cancel(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+            except Exception:
+                pass
+
+    def run(self):
+        master, slave = os.openpty()
+        try:
+            env = dict(os.environ, TERM="dumb")
+            self.proc = subprocess.Popen(
+                self.argv, stdin=slave, stdout=slave, stderr=slave,
+                close_fds=True, start_new_session=True, env=env)
+        except FileNotFoundError:
+            self.line.emit(f"error: {self.argv[0]} is not installed")
+            self.finished_rc.emit(127)
+            os.close(master), os.close(slave)
+            return
+        os.close(slave)
+        buf = b""
+        while True:
+            r, _, _ = select.select([master], [], [], 0.3)
+            if master in r:
+                try:
+                    data = os.read(master, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                buf += data
+                # answer any password prompt still waiting on the same line
+                tail = buf.split(b"\n")[-1].split(b"\r")[-1]
+                if self.answers and b"assword" in tail and tail.rstrip().endswith(b":"):
+                    os.write(master, self.answers.pop(0).encode() + b"\n")
+                    buf += b"\n"
+                while True:
+                    idx = min([i for i in (buf.find(b"\n"), buf.find(b"\r")) if i >= 0],
+                              default=-1)
+                    if idx < 0:
+                        break
+                    chunk, buf = buf[:idx], buf[idx + 1:]
+                    text = chunk.decode("utf-8", "replace").strip()
+                    if text:
+                        self.line.emit(text)
+                        for tok in text.replace("(", " ").split():
+                            if tok.endswith("%") and tok[:-1].isdigit():
+                                self.pct.emit(int(tok[:-1]))
+                                break
+            elif self.proc.poll() is not None:
+                break
+        os.close(master)
+        self.finished_rc.emit(self.proc.wait())
+
+
+class Job(QThread):
+    """Runs a python callable off the UI thread."""
+    progress = Signal(int, str)
+    done = Signal(object, str)
+
+    def __init__(self, fn, parent=None):
+        super().__init__(parent)
+        self.fn = fn
+
+    def run(self):
+        try:
+            self.done.emit(self.fn(lambda n, msg="": self.progress.emit(n, msg)), "")
+        except BackupError as e:
+            self.done.emit(None, str(e))
+        except Exception as e:
+            self.done.emit(None, f"{type(e).__name__}: {e}")
+
+
+class DevicePoll(QThread):
+    info = Signal(dict)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        while not self._stop:
+            d = {"udids": [u for u in sh(["idevice_id", "-l"], 5).splitlines() if u]}
+            if d["udids"]:
+                u = d["udids"][0]
+                for key, field in (("DeviceName", "name"), ("ProductVersion", "ios"),
+                                   ("ProductType", "model"), ("SerialNumber", "serial"),
+                                   ("TotalDiskCapacity", "capacity")):
+                    d[field] = sh(["ideviceinfo", "-u", u, "-k", key], 5)
+                d["paired"] = subprocess.run(
+                    ["idevicepair", "-u", u, "validate"],
+                    capture_output=True).returncode == 0
+                d["encrypt"] = sh(["ideviceinfo", "-u", u, "-q",
+                                   "com.apple.mobile.backup", "-k", "WillEncrypt"], 5)
+            self.info.emit(d)
+            for _ in range(30):
+                if self._stop:
+                    return
+                self.msleep(100)
+
+
+# --------------------------------------------------------------------------
+# main window
+# --------------------------------------------------------------------------
+
+class Main(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("iPhone Backup")
+        self.resize(1100, 740)
+        self.backup = None          # unlocked iphonelib.Backup
+        self.cur_path = ""
+        self.proc = None
+        self.job = None
+        self.dev = {}
+
+        tabs = QTabWidget()
+        tabs.addTab(self.build_device_tab(), "Device && backup")
+        tabs.addTab(self.build_explore_tab(), "Explore backup")
+        tabs.addTab(self.build_messages_tab(), "Messages")
+        self.setCentralWidget(tabs)
+        self.status = self.statusBar()
+
+        self.poll = DevicePoll(self)
+        self.poll.info.connect(self.on_device)
+        self.poll.start()
+        self.refresh_backups()
+
+    # ---------------- device tab ----------------
+    def build_device_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+
+        self.dot = QLabel("●")
+        self.dot.setStyleSheet("color:#888; font-size:22px")
+        self.dev_label = QLabel("Looking for a device…")
+        f = QFont(); f.setPointSize(13); f.setBold(True)
+        self.dev_label.setFont(f)
+        top = QHBoxLayout()
+        top.addWidget(self.dot)
+        top.addWidget(self.dev_label, 1)
+        self.pair_btn = QPushButton("Pair / Trust")
+        self.pair_btn.clicked.connect(self.do_pair)
+        top.addWidget(self.pair_btn)
+        v.addLayout(top)
+
+        box = QGroupBox("Device")
+        form = QFormLayout(box)
+        self.f_model = QLabel("–"); self.f_ios = QLabel("–")
+        self.f_serial = QLabel("–"); self.f_cap = QLabel("–")
+        self.f_enc = QLabel("–")
+        form.addRow("Model", self.f_model)
+        form.addRow("iOS", self.f_ios)
+        form.addRow("Serial", self.f_serial)
+        form.addRow("Capacity", self.f_cap)
+        enc = QHBoxLayout()
+        self.f_enc.setMinimumWidth(70)
+        enc.addWidget(self.f_enc)
+        for text, arg in (("Turn on…", "on"), ("Turn off…", "off"),
+                          ("Change password…", "change")):
+            b = QPushButton(text)
+            b.clicked.connect(lambda _=False, a=arg: self.do_encryption(a))
+            enc.addWidget(b)
+        enc.addStretch(1)
+        form.addRow("Backup encryption", enc)
+        box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        v.addWidget(box)
+
+        box2 = QGroupBox("Backup")
+        g = QVBoxLayout(box2)
+        row = QHBoxLayout()
+        self.dir_edit = QLineEdit(str(backup_dir()))
+        browse = QPushButton("Change…")
+        browse.clicked.connect(self.pick_dir)
+        row.addWidget(QLabel("Save to")); row.addWidget(self.dir_edit, 1); row.addWidget(browse)
+        g.addLayout(row)
+        row2 = QHBoxLayout()
+        self.full_cb = QCheckBox("Full backup (uncheck for incremental)")
+        self.full_cb.setChecked(True)
+        self.wifi_cb = QCheckBox("Over Wi-Fi")
+        self.start_btn = QPushButton("Back up now")
+        self.start_btn.clicked.connect(self.do_backup)
+        self.cancel_btn = QPushButton("Stop")
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(lambda: self.proc and self.proc.cancel())
+        row2.addWidget(self.full_cb); row2.addWidget(self.wifi_cb)
+        row2.addStretch(1); row2.addWidget(self.start_btn); row2.addWidget(self.cancel_btn)
+        g.addLayout(row2)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(True)
+        g.addWidget(self.bar)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setFont(QFont("monospace", 9))
+        g.addWidget(self.log, 1)
+        v.addWidget(box2, 1)
+        return w
+
+    def on_device(self, d):
+        self.dev = d
+        if not d.get("udids"):
+            self.dot.setStyleSheet("color:#888; font-size:22px")
+            self.dev_label.setText("No iPhone connected — plug it in and unlock it")
+            for f in (self.f_model, self.f_ios, self.f_serial, self.f_cap, self.f_enc):
+                f.setText("–")
+            self.pair_btn.setEnabled(False)
+            self.start_btn.setEnabled(False)
+            return
+        paired = d.get("paired")
+        self.dot.setStyleSheet(f"color:{'#2ecc71' if paired else '#f39c12'}; font-size:22px")
+        self.dev_label.setText(
+            f"{d.get('name') or 'iPhone'} — {'ready' if paired else 'not paired yet'}")
+        self.f_model.setText(d.get("model") or "–")
+        self.f_ios.setText(d.get("ios") or "–")
+        self.f_serial.setText(d.get("serial") or "–")
+        cap = d.get("capacity")
+        self.f_cap.setText(human(int(cap)) if cap and cap.isdigit() else "–")
+        enc = (d.get("encrypt") or "").lower()
+        self.f_enc.setText({"true": "on", "false": "off"}.get(enc, "unknown"))
+        self.pair_btn.setEnabled(not paired)
+        self.start_btn.setEnabled(bool(paired) and self.proc is None)
+
+    def udid_args(self):
+        a = []
+        if self.dev.get("udids"):
+            a += ["-u", self.dev["udids"][0]]
+        if self.wifi_cb.isChecked():
+            a += ["-n"]
+        return a
+
+    def run_proc(self, argv, answers=None, on_done=None):
+        if self.proc:
+            QMessageBox.information(self, "Busy", "Another operation is still running.")
+            return
+        self.log.appendPlainText("$ " + " ".join(argv))
+        self.proc = Proc(argv, answers, self)
+        self.proc.line.connect(self.log.appendPlainText)
+        self.proc.pct.connect(self.bar.setValue)
+        self.start_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(True)
+
+        def finished(rc):
+            self.proc = None
+            self.cancel_btn.setEnabled(False)
+            self.start_btn.setEnabled(bool(self.dev.get("paired")))
+            self.log.appendPlainText(f"— exit {rc} —\n")
+            if on_done:
+                on_done(rc)
+        self.proc.finished_rc.connect(finished)
+        self.proc.start()
+
+    def do_pair(self):
+        QMessageBox.information(self, "Pairing",
+                                "Unlock the iPhone, then tap Trust when it asks.")
+        self.run_proc(["idevicepair"] + self.udid_args()[:2] + ["pair"])
+
+    def pick_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "Backup folder", self.dir_edit.text())
+        if d:
+            self.dir_edit.setText(d)
+            set_backup_dir(d)
+            self.refresh_backups()
+
+    def do_encryption(self, mode):
+        pw, ok = self.ask_password(
+            {"on": "New backup password", "off": "Current backup password",
+             "change": "Current backup password"}[mode])
+        if not ok or not pw:
+            return
+        answers = [pw, pw]
+        cmd = "changepw" if mode == "change" else "encryption"
+        argv = ["idevicebackup2", "-i"] + self.udid_args() + [cmd]
+        if mode in ("on", "off"):
+            argv.append(mode)
+        if mode == "change":
+            new, ok2 = self.ask_password("New backup password")
+            if not ok2 or not new:
+                return
+            answers = [pw, new, new]
+        argv.append(self.dir_edit.text())
+        QMessageBox.information(
+            self, "Check the phone",
+            "iOS may ask for the device passcode on the iPhone itself.\n\n"
+            "Keep this password safe — without it the backup cannot be read "
+            "or restored, and Apple cannot recover it.")
+        self.run_proc(argv, answers)
+
+    def ask_password(self, title):
+        from PySide6.QtWidgets import QInputDialog
+        return QInputDialog.getText(self, title, title + ":", QLineEdit.Password)
+
+    def do_backup(self):
+        dest = Path(self.dir_edit.text()).expanduser()
+        dest.mkdir(parents=True, exist_ok=True)
+        set_backup_dir(dest)
+        argv = ["idevicebackup2"] + self.udid_args() + ["backup"]
+        if self.full_cb.isChecked():
+            argv.append("--full")
+        argv.append(str(dest))
+        self.bar.setValue(0)
+        self.log.clear()
+        self.status.showMessage("Backing up — keep the phone unlocked and connected")
+        self.run_proc(argv, on_done=lambda rc: (
+            self.bar.setValue(100 if rc == 0 else self.bar.value()),
+            self.refresh_backups(),
+            self.status.showMessage("Backup finished" if rc == 0 else "Backup failed", 8000)))
+
+    # ---------------- explorer tab ----------------
+    def build_explore_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+
+        row = QHBoxLayout()
+        self.backup_combo = QComboBox()
+        self.backup_combo.setMinimumWidth(380)
+        row.addWidget(QLabel("Backup")); row.addWidget(self.backup_combo, 1)
+        b = QPushButton("Rescan"); b.clicked.connect(self.refresh_backups); row.addWidget(b)
+        b = QPushButton("Open folder…"); b.clicked.connect(self.open_other); row.addWidget(b)
+        v.addLayout(row)
+
+        row2 = QHBoxLayout()
+        self.pw_edit = QLineEdit()
+        self.pw_edit.setEchoMode(QLineEdit.Password)
+        self.pw_edit.setPlaceholderText("backup password")
+        self.pw_edit.returnPressed.connect(self.do_open)
+        self.remember_cb = QCheckBox("Remember")
+        self.open_btn = QPushButton("Open")
+        self.open_btn.clicked.connect(self.do_open)
+        row2.addWidget(self.pw_edit, 1); row2.addWidget(self.remember_cb)
+        row2.addWidget(self.open_btn)
+        v.addLayout(row2)
+        self.backup_combo.currentIndexChanged.connect(self.on_backup_pick)
+
+        self.split = QSplitter()
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Folders"])
+        self.tree.itemExpanded.connect(self.expand_item)
+        self.tree.itemClicked.connect(
+            lambda it, _c: self.navigate(it.data(0, Qt.UserRole)))
+        self.split.addWidget(self.tree)
+
+        right = QWidget()
+        rv = QVBoxLayout(right)
+        rv.setContentsMargins(0, 0, 0, 0)
+        srow = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("search the whole backup (e.g. *.heic, whatsapp, .db)")
+        self.search.returnPressed.connect(self.do_search)
+        sb = QPushButton("Search"); sb.clicked.connect(self.do_search)
+        srow.addWidget(self.search, 1); srow.addWidget(sb)
+        rv.addLayout(srow)
+
+        self.crumb = QLabel("no backup open — pick one above and press Open")
+        self.crumb.setStyleSheet("color:#888")
+        rv.addWidget(self.crumb)
+
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["Name", "Size", "Modified"])
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.itemSelectionChanged.connect(self.preview_selected)
+        self.table.itemDoubleClicked.connect(self.table_activated)
+        self.preview = QStackedWidget()
+        self.pv_text = QPlainTextEdit(); self.pv_text.setReadOnly(True)
+        self.pv_text.setFont(QFont("monospace", 9))
+        self.pv_image = QLabel("select a file to preview")
+        self.pv_image.setAlignment(Qt.AlignCenter)
+        # a big pixmap must never dictate the pane's size
+        self.pv_image.setMinimumSize(10, 10)
+        self.pv_image.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.preview.addWidget(self.pv_text)
+        self.preview.addWidget(self.pv_image)
+        self.preview.setMinimumHeight(120)
+
+        self.vsplit = QSplitter(Qt.Vertical)
+        self.vsplit.addWidget(self.table)
+        self.vsplit.addWidget(self.preview)
+        self.vsplit.setStretchFactor(0, 3)
+        self.vsplit.setStretchFactor(1, 2)
+        self.vsplit.setSizes([420, 280])
+        rv.addWidget(self.vsplit, 1)
+        self.split.addWidget(right)
+        self.split.setSizes([320, 780])
+        v.addWidget(self.split, 1)
+
+        brow = QHBoxLayout()
+        for text, fn in (("Extract selected…", self.extract_selected),
+                         ("Export this folder…", self.export_folder),
+                         ("Export camera roll…", self.export_photos),
+                         ("Export everything…", self.export_all)):
+            btn = QPushButton(text); btn.clicked.connect(fn); brow.addWidget(btn)
+        brow.addStretch(1)
+        self.ex_bar = QProgressBar(); self.ex_bar.setMaximumWidth(240)
+        brow.addWidget(self.ex_bar)
+        v.addLayout(brow)
+        return w
+
+    def on_backup_pick(self, _idx=0):
+        """Only ask for a password when the selected backup actually needs one."""
+        path = self.backup_combo.currentData()
+        enc = False
+        if path:
+            try:
+                enc = bool(plistlib.loads(
+                    (Path(path) / "Manifest.plist").read_bytes()).get("IsEncrypted"))
+            except Exception:
+                enc = True
+        self.pw_edit.setVisible(enc)
+        self.remember_cb.setVisible(enc)
+
+    def refresh_backups(self):
+        self.backup_combo.clear()
+        for p in discover():
+            try:
+                meta = plistlib.loads((p / "Manifest.plist").read_bytes())
+                info = plistlib.loads((p / "Info.plist").read_bytes())
+                d = meta.get("Date")
+                when = d.strftime("%Y-%m-%d %H:%M") if hasattr(d, "strftime") else "?"
+                label = (f"{info.get('Display Name', p.name)} — {when}"
+                         f" — {'encrypted' if meta.get('IsEncrypted') else 'plain'}")
+            except Exception:
+                label = str(p)
+            self.backup_combo.addItem(label, str(p))
+        self.on_backup_pick()
+
+    def open_other(self):
+        d = QFileDialog.getExistingDirectory(self, "Backup folder", str(backup_dir()))
+        if not d:
+            return
+        if not is_backup(Path(d)):
+            QMessageBox.warning(self, "Not a backup",
+                                "That folder has no Manifest.plist / Info.plist.")
+            return
+        self.backup_combo.addItem(d, d)
+        self.backup_combo.setCurrentIndex(self.backup_combo.count() - 1)
+        self.do_open()
+
+    def do_open(self):
+        path = self.backup_combo.currentData()
+        if not path:
+            QMessageBox.information(self, "No backup", "No backups found yet.")
+            return
+        pw = self.pw_edit.text() or None
+        self.open_btn.setEnabled(False)
+        self.status.showMessage("Opening backup…")
+
+        def work(_report):
+            return Backup(Path(path), password=pw)
+
+        def done(res, err):
+            self.open_btn.setEnabled(True)
+            if err:
+                self.status.clearMessage()
+                QMessageBox.critical(self, "Could not open backup", err)
+                return
+            self.backup = res
+            if self.remember_cb.isChecked() and res.encrypted and pw:
+                remember_password(Path(path), pw)
+            self.pw_edit.clear()
+            self.status.showMessage(
+                f"{res.device} — iOS {res.ios} — {res.when}"
+                f" — {'encrypted' if res.encrypted else 'plain'}", 10000)
+            self.fill_tree()
+            self.navigate("")
+        self.run_job(work, done)
+
+    def run_job(self, work, done):
+        self.job = Job(work, self)
+        self.job.progress.connect(
+            lambda n, m: (self.ex_bar.setValue(n), m and self.status.showMessage(m)))
+        self.job.done.connect(lambda r, e: (done(r, e), setattr(self, "job", None)))
+        self.job.start()
+
+    def fill_tree(self):
+        self.tree.clear()
+        if not self.backup:
+            return
+        for name, _is_dir, _e in self.backup.children(""):
+            it = QTreeWidgetItem([name])
+            it.setData(0, Qt.UserRole, name)
+            it.addChild(QTreeWidgetItem(["…"]))
+            self.tree.addTopLevelItem(it)
+
+    def expand_item(self, item):
+        if item.childCount() == 1 and item.child(0).text(0) == "…":
+            item.takeChildren()
+            base = item.data(0, Qt.UserRole)
+            for name, is_dir, _e in self.backup.children(base):
+                if not is_dir:
+                    continue
+                ch = QTreeWidgetItem([name])
+                ch.setData(0, Qt.UserRole, f"{base}/{name}")
+                ch.addChild(QTreeWidgetItem(["…"]))
+                item.addChild(ch)
+
+    def navigate(self, path):
+        if self.backup is None:
+            return
+        self.cur_path = path or ""
+        self.crumb.setText("/" + self.cur_path if self.cur_path else "/  (all domains)")
+        rows = self.backup.children(self.cur_path)
+        self.fill_table([(n, d, e) for n, d, e in rows])
+
+    def fill_table(self, rows, show_path=False):
+        self.table.setRowCount(0)
+        for name, is_dir, e in rows:
+            r = self.table.rowCount()
+            self.table.insertRow(r)
+            label = f"📁 {name}" if is_dir else name
+            item = QTableWidgetItem(label)
+            item.setData(Qt.UserRole, (is_dir, e.path if e else
+                                       f"{self.cur_path}/{name}".strip("/")))
+            self.table.setItem(r, 0, item)
+            self.table.setItem(r, 1, QTableWidgetItem("" if is_dir else human(e.size)))
+            when = ""
+            if e is not None and e.mtime:
+                when = datetime.fromtimestamp(e.mtime).strftime("%Y-%m-%d %H:%M")
+            self.table.setItem(r, 2, QTableWidgetItem(when))
+
+    def table_activated(self, item):
+        is_dir, path = self.table.item(item.row(), 0).data(Qt.UserRole)
+        if is_dir:
+            self.navigate(path)
+
+    def selected_entries(self):
+        out = []
+        for idx in {i.row() for i in self.table.selectedItems()}:
+            is_dir, path = self.table.item(idx, 0).data(Qt.UserRole)
+            out.append((is_dir, path))
+        return out
+
+    def preview_selected(self):
+        sel = self.selected_entries()
+        if len(sel) != 1 or self.backup is None:
+            return
+        is_dir, path = sel[0]
+        if is_dir:
+            self.preview.setCurrentIndex(0)
+            self.pv_text.setPlainText(f"{path}/")
+            return
+        e = self.backup.get(path)
+        if not e:
+            return
+        if e.size > 25 * 1024 * 1024:
+            self.preview.setCurrentIndex(0)
+            self.pv_text.setPlainText(f"{path}\n{human(e.size)} — too large to preview")
+            return
+        try:
+            data = self.backup.read(e)
+        except BackupError as ex:
+            self.pv_text.setPlainText(str(ex))
+            self.preview.setCurrentIndex(0)
+            return
+        ext = Path(path).suffix.lower()
+        if ext in IMAGE_EXT:
+            pix = QPixmap()
+            if pix.loadFromData(data):
+                self._pv_pixmap = pix
+                self.preview.setCurrentIndex(1)
+                self.rescale_preview()
+                return
+        self._pv_pixmap = None
+        self.preview.setCurrentIndex(0)
+        if data[:6] == b"bplist" or ext == ".plist":
+            try:
+                self.pv_text.setPlainText(str(plistlib.loads(data))[:20000])
+                return
+            except Exception:
+                pass
+        if data[:15] == b"SQLite format 3":
+            self.pv_text.setPlainText(
+                f"{path}\nSQLite database, {human(e.size)}\n\n"
+                "Use 'Extract selected…' and open it with sqlite3, or the CLI:\n"
+                f"  iphone-explore db '{path}'")
+            return
+        try:
+            self.pv_text.setPlainText(data[:200000].decode("utf-8"))
+        except UnicodeDecodeError:
+            dump = "\n".join(
+                f"{i:08x}  {data[i:i+16].hex(' '):<47}  "
+                f"{''.join(chr(c) if 32 <= c < 127 else '.' for c in data[i:i+16])}"
+                for i in range(0, min(len(data), 2048), 16))
+            self.pv_text.setPlainText(f"{path} — {human(e.size)} binary\n\n{dump}")
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self.rescale_preview()
+
+    def rescale_preview(self):
+        pm = getattr(self, "_pv_pixmap", None)
+        if pm is not None and self.preview.currentIndex() == 1:
+            self.pv_image.setPixmap(pm.scaled(
+                self.pv_image.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def do_search(self):
+        if self.backup is None:
+            return
+        q = self.search.text().strip()
+        if not q:
+            self.navigate(self.cur_path)
+            return
+        rows = [(e.path, False, e) for e in self.backup.query(pattern=q, limit=3000)]
+        self.crumb.setText(f"search: {q}  —  {len(rows)} match(es)")
+        self.fill_table(rows, show_path=True)
+        self.status.showMessage(f"{len(rows)} match(es) for {q}", 6000)
+
+    # ---- extraction ----
+    def ask_out_dir(self, title):
+        return QFileDialog.getExistingDirectory(self, title, str(Path.home()))
+
+    def _export(self, entries_fn, out, label):
+        b = self.backup
+
+        def work(report):
+            entries = entries_fn()
+            total = len(entries)
+            n = size = 0
+            for e in entries:
+                b.extract_to(e, Path(out) / e.domain / e.rel)
+                n += 1
+                size += e.size
+                if total and n % 25 == 0:
+                    report(int(n * 100 / total), f"{n}/{total} files…")
+            return n, size
+
+        def done(res, err):
+            self.ex_bar.setValue(0)
+            if err:
+                QMessageBox.critical(self, "Export failed", err)
+                return
+            n, size = res
+            self.status.showMessage(f"{label}: {n} files ({human(size)}) → {out}", 15000)
+            QMessageBox.information(self, "Done",
+                                    f"{n} files ({human(size)}) written to\n{out}")
+        self.run_job(work, done)
+
+    def guard(self):
+        if self.backup is None:
+            QMessageBox.information(self, "No backup open",
+                                    "Pick a backup and press Open first.")
+            return False
+        if self.job is not None:
+            QMessageBox.information(self, "Busy", "An export is already running.")
+            return False
+        return True
+
+    def extract_selected(self):
+        if not self.guard():
+            return
+        sel = self.selected_entries()
+        if not sel:
+            QMessageBox.information(self, "Nothing selected", "Select files first.")
+            return
+        out = self.ask_out_dir("Extract to")
+        if not out:
+            return
+
+        def entries():
+            res = []
+            for is_dir, path in sel:
+                if is_dir:
+                    dom, _, sub = path.partition("/")
+                    res += [e for e in self.backup.query(domain=dom)
+                            if not sub or e.rel == sub or e.rel.startswith(sub + "/")]
+                else:
+                    e = self.backup.get(path)
+                    if e:
+                        res.append(e)
+            return res
+        self._export(entries, out, "Extracted")
+
+    def export_folder(self):
+        if not self.guard():
+            return
+        out = self.ask_out_dir("Export folder to")
+        if not out:
+            return
+        path = self.cur_path
+        dom, _, sub = path.partition("/")
+
+        def entries():
+            return [e for e in self.backup.query(domain=dom or None)
+                    if not sub or e.rel == sub or e.rel.startswith(sub + "/")]
+        self._export(entries, out, f"Exported {path or 'everything'}")
+
+    def export_photos(self):
+        if not self.guard():
+            return
+        out = self.ask_out_dir("Export camera roll to")
+        if not out:
+            return
+
+        def entries():
+            return [e for e in self.backup.query(domain="CameraRollDomain")
+                    if e.rel.startswith("Media/")]
+        self._export(entries, out, "Camera roll")
+
+    def export_all(self):
+        if not self.guard():
+            return
+        out = self.ask_out_dir("Export the whole backup to")
+        if not out:
+            return
+        self._export(lambda: list(self.backup.query()), out, "Full export")
+
+    # ---------------- messages tab ----------------
+    def build_messages_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        row = QHBoxLayout()
+        load = QPushButton("Load conversations")
+        load.clicked.connect(self.load_messages)
+        self.msg_search = QLineEdit()
+        self.msg_search.setPlaceholderText("filter conversations")
+        self.msg_search.textChanged.connect(self.filter_chats)
+        row.addWidget(load); row.addWidget(self.msg_search, 1)
+        save = QPushButton("Save this conversation…")
+        save.clicked.connect(self.save_chat)
+        row.addWidget(save)
+        v.addLayout(row)
+        sp = QSplitter()
+        self.chats = QListWidget()
+        self.chats.currentItemChanged.connect(self.show_chat)
+        sp.addWidget(self.chats)
+        self.msgs = QTextBrowser()
+        sp.addWidget(self.msgs)
+        sp.setSizes([300, 800])
+        v.addWidget(sp, 1)
+        return w
+
+    def load_messages(self):
+        if not self.guard():
+            return
+        b = self.backup
+
+        def work(report):
+            report(10, "decrypting sms.db…")
+            e = b.get("HomeDomain/Library/SMS/sms.db")
+            if not e:
+                raise BackupError("this backup has no Messages database")
+            import tempfile
+            tmp = Path(tempfile.mkdtemp(prefix="iphone-gui-")) / "sms.db"
+            b.extract_to(e, tmp)
+            for suffix in ("-wal", "-shm"):
+                side = b.get("HomeDomain/Library/SMS/sms.db" + suffix)
+                if side:
+                    b.extract_to(side, tmp.with_name(tmp.name + suffix))
+            # opened here but used from the UI thread once the job finishes
+            con = sqlite3.connect(f"file:{tmp}?mode=ro", uri=True, check_same_thread=False)
+            con.row_factory = sqlite3.Row
+            report(60, "reading conversations…")
+            chats = con.execute("""
+                SELECT c.ROWID rid, COALESCE(NULLIF(c.display_name,''), c.chat_identifier) nm,
+                       COUNT(m.ROWID) n, MAX(m.date) last
+                FROM chat c
+                JOIN chat_message_join j ON j.chat_id = c.ROWID
+                JOIN message m ON m.ROWID = j.message_id
+                GROUP BY c.ROWID ORDER BY last DESC""").fetchall()
+            return con, [dict(r) for r in chats]
+
+        def done(res, err):
+            self.ex_bar.setValue(0)
+            if err:
+                QMessageBox.critical(self, "Messages", err)
+                return
+            self.msg_con, chats = res
+            self.chats.clear()
+            for c in chats:
+                it = QListWidgetItem(f"{c['nm']}  ({c['n']})")
+                it.setData(Qt.UserRole, c["rid"])
+                self.chats.addItem(it)
+            self.status.showMessage(f"{len(chats)} conversations", 8000)
+        self.run_job(work, done)
+
+    def filter_chats(self, text):
+        t = text.lower()
+        for i in range(self.chats.count()):
+            it = self.chats.item(i)
+            it.setHidden(t not in it.text().lower())
+
+    def show_chat(self, cur, _prev=None):
+        if cur is None or not hasattr(self, "msg_con"):
+            return
+        rid = cur.data(Qt.UserRole)
+        rows = self.msg_con.execute("""
+            SELECT m.date, m.is_from_me, m.text, m.attributedBody, h.id who
+            FROM message m
+            JOIN chat_message_join j ON j.message_id = m.ROWID
+            LEFT JOIN handle h ON h.ROWID = m.handle_id
+            WHERE j.chat_id = ? ORDER BY m.date""", (rid,)).fetchall()
+        out = []
+        for r in rows:
+            body = r["text"] or attributed_text(r["attributedBody"])
+            if not body:
+                continue
+            ts = r["date"] or 0
+            secs = ts / 1e9 if ts > 1e12 else ts
+            when = datetime.fromtimestamp(secs + APPLE_EPOCH).strftime("%Y-%m-%d %H:%M")
+            who = "me" if r["is_from_me"] else (r["who"] or cur.text())
+            colour = "#2ecc71" if r["is_from_me"] else "#3498db"
+            safe = (body.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+            out.append(f'<p style="margin:2px 0"><span style="color:#888">{when}</span> '
+                       f'<b style="color:{colour}">{who}</b>: {safe}</p>')
+        self.msgs.setHtml("".join(out) or "<i>no readable messages in this conversation</i>")
+
+    def save_chat(self):
+        if self.chats.currentItem() is None:
+            return
+        f, _ = QFileDialog.getSaveFileName(self, "Save conversation",
+                                           str(Path.home() / "conversation.html"))
+        if f:
+            Path(f).write_text(self.msgs.toHtml(), encoding="utf-8")
+            self.status.showMessage(f"saved → {f}", 8000)
+
+    def closeEvent(self, ev):
+        self.poll.stop()
+        self.poll.wait(1500)
+        if self.proc:
+            self.proc.cancel()
+        if self.backup:
+            self.backup.cleanup()
+        ev.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("iPhone Backup")
+    icon = Path(__file__).resolve().parent / "iphone-toolkit.svg"
+    if icon.exists():
+        app.setWindowIcon(QIcon(str(icon)))
+    w = Main()
+    w.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

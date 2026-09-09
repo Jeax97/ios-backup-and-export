@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# iphone-backup - drive idevicebackup2 with sane defaults on Linux.
+set -uo pipefail
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/iphone-backup"
+CONFIG="$CONFIG_DIR/config"
+[ -f "$CONFIG" ] && . "$CONFIG"
+BACKUP_DIR="${IPHONE_BACKUP_DIR:-${BACKUP_DIR:-$HOME/Backups/iPhone}}"
+
+NET=()
+UDID=()
+
+c() { printf '\033[%sm%s\033[0m\n' "$1" "$2"; }
+ok()   { c "32" "  ok   $*"; }
+warn() { c "33" "  warn $*"; }
+bad()  { c "31" "  fail $*"; }
+die()  { c "31" "error: $*" >&2; exit 1; }
+
+need() { command -v "$1" >/dev/null 2>&1 || die "$1 not installed - run: sudo pacman -S usbmuxd libimobiledevice"; }
+
+ensure_usbmuxd() {
+  command -v usbmuxd >/dev/null 2>&1 || die "usbmuxd is not installed - run: sudo pacman -S usbmuxd ifuse"
+  if ! pgrep -x usbmuxd >/dev/null 2>&1; then
+    systemctl start usbmuxd 2>/dev/null || sudo systemctl start usbmuxd 2>/dev/null || true
+    sleep 1
+  fi
+}
+
+devices() { idevice_id -l 2>/dev/null | grep -v '^$'; }
+
+cmd_check() {
+  c "1" "iPhone backup - environment check"
+  for b in usbmuxd idevice_id idevicebackup2 ifuse; do
+    if command -v "$b" >/dev/null 2>&1; then ok "$b"; else bad "$b missing"; fi
+  done
+  if pgrep -x usbmuxd >/dev/null 2>&1; then ok "usbmuxd running"; else warn "usbmuxd not running (it starts on plug-in via udev)"; fi
+  local list; list=$(devices)
+  if [ -z "$list" ]; then
+    warn "no device detected - plug the iPhone in over USB and unlock it"
+  else
+    while read -r u; do
+      local name; name=$(ideviceinfo -u "$u" -k DeviceName 2>/dev/null || echo "?")
+      local ver;  ver=$(ideviceinfo -u "$u" -k ProductVersion 2>/dev/null || echo "?")
+      if idevicepair -u "$u" validate >/dev/null 2>&1; then
+        ok "$name (iOS $ver)  udid $u  paired"
+      else
+        warn "$name  udid $u  NOT paired - run: iphone-backup pair"
+      fi
+    done <<< "$list"
+  fi
+  [ -d "$BACKUP_DIR" ] && ok "backup dir $BACKUP_DIR" || warn "backup dir $BACKUP_DIR (will be created)"
+}
+
+cmd_pair() {
+  ensure_usbmuxd
+  echo "Unlock the iPhone and tap 'Trust' when it asks."
+  idevicepair "${UDID[@]}" pair || die "pairing failed - unlock the phone and retry"
+  idevicepair "${UDID[@]}" validate && c "32" "paired."
+}
+
+cmd_info() {
+  ensure_usbmuxd
+  ideviceinfo "${UDID[@]}" | grep -E '^(DeviceName|ProductType|ProductVersion|SerialNumber|PhoneNumber|TotalDiskCapacity|UniqueDeviceID):' || ideviceinfo "${UDID[@]}"
+  echo
+  idevicebackup2 "${NET[@]}" "${UDID[@]}" info "$BACKUP_DIR" 2>&1 | head -20
+}
+
+cmd_encrypt() {
+  ensure_usbmuxd
+  mkdir -p "$BACKUP_DIR"
+  case "${1:-}" in
+    on)     idevicebackup2 -i "${NET[@]}" "${UDID[@]}" encryption on "$BACKUP_DIR" ;;
+    off)    idevicebackup2 -i "${NET[@]}" "${UDID[@]}" encryption off "$BACKUP_DIR" ;;
+    change) idevicebackup2 -i "${NET[@]}" "${UDID[@]}" changepw "$BACKUP_DIR" ;;
+    *) die "usage: iphone-backup encrypt on|off|change" ;;
+  esac
+  echo
+  c "33" "Note: iOS may ask for the device passcode on the phone itself. Keep this password -"
+  c "33" "without it the backup cannot be read or restored. Apple cannot recover it."
+}
+
+cmd_run() {
+  ensure_usbmuxd
+  [ -n "$(devices)" ] || die "no iPhone detected - plug it in and unlock it"
+  mkdir -p "$BACKUP_DIR"
+  local args=(--full)
+  [ "${1:-}" = "--incremental" ] && args=()
+  c "1" "Backing up to $BACKUP_DIR"
+  echo "Keep the phone unlocked and connected. First full backup can take a while."
+  local start=$SECONDS
+  idevicebackup2 "${NET[@]}" "${UDID[@]}" backup "${args[@]}" "$BACKUP_DIR" || die "backup failed"
+  c "32" "done in $(( (SECONDS-start)/60 ))m$(( (SECONDS-start)%60 ))s"
+  du -sh "$BACKUP_DIR" 2>/dev/null
+  echo "Browse it with:  iphone-explore shell"
+}
+
+cmd_list() { command -v iphone-explore >/dev/null && iphone-explore list || ls -la "$BACKUP_DIR"; }
+
+cmd_restore() {
+  ensure_usbmuxd
+  c "31" "RESTORE WIPES THE PHONE and replaces its contents with this backup."
+  read -rp "Type RESTORE to continue: " a
+  [ "$a" = "RESTORE" ] || { echo "aborted"; exit 1; }
+  idevicebackup2 -i "${NET[@]}" "${UDID[@]}" restore --system --settings "$BACKUP_DIR"
+}
+
+usage() {
+  cat <<USAGE
+iphone-backup - back up an iPhone on Linux (libimobiledevice)
+
+  check              verify tools, daemon, pairing and device
+  pair               pair / trust this computer
+  info               device + last-backup info
+  encrypt on|off|change
+                     manage backup encryption (needed for Health, Keychain, call log)
+  run [--incremental]  full backup (default) or incremental
+  list               list backups on this machine
+  restore            restore this backup to the phone (destructive)
+
+Options:  -u UDID     target a specific device
+          -n          talk to the device over Wi-Fi instead of USB
+
+Backup dir: $BACKUP_DIR   (override with IPHONE_BACKUP_DIR or $CONFIG)
+USAGE
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -u) UDID=(-u "$2"); shift 2 ;;
+    -n) NET=(-n); shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) break ;;
+  esac
+done
+
+cmd="${1:-check}"; shift || true
+case "$cmd" in
+  check) cmd_check ;;
+  pair) cmd_pair ;;
+  info) cmd_info ;;
+  encrypt) cmd_encrypt "$@" ;;
+  run|backup) cmd_run "$@" ;;
+  list) cmd_list ;;
+  restore) cmd_restore ;;
+  help|-h|--help) usage ;;
+  *) die "unknown command '$cmd' (try: iphone-backup help)" ;;
+esac

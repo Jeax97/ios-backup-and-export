@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""
+iphone-explore - browse and extract files from an iTunes-format iPhone backup.
+
+Handles encrypted backups (decrypts the keybag, Manifest.db and individual
+files on the fly). Works on Linux/macOS backups made by idevicebackup2,
+Finder or iTunes.
+"""
+
+import argparse
+import fnmatch
+import getpass
+import os
+import plistlib
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+# find iphonelib.py: next to this script (git checkout) or under <prefix>/lib
+_here = Path(__file__).resolve()
+for _p in (_here.parent, _here.parent.parent / "lib" / "iphone-toolkit",
+           Path("/usr/lib/iphone-toolkit"), Path("/usr/local/lib/iphone-toolkit"),
+           Path.home() / ".local/lib/iphone-toolkit"):
+    if (_p / "iphonelib.py").exists():
+        sys.path.insert(0, str(_p))
+        break
+from iphonelib import (APPLE_EPOCH, Backup, BackupError, Entry, attributed_text,  # noqa: E402
+                       config_roots, die, discover, human, is_backup,
+                       nska_unpack, remember_password)
+
+# --------------------------------------------------------------------------
+# commands
+# --------------------------------------------------------------------------
+
+def pick_backup(args):
+    if args.backup:
+        p = Path(args.backup).expanduser()
+        if not is_backup(p):
+            die(f"{p} is not a backup directory")
+    else:
+        found = discover()
+        if not found:
+            die("no backups found - run 'iphone-backup run' first, or pass -b <dir>")
+        p = max(found, key=lambda d: (d / "Manifest.plist").stat().st_mtime)
+    pw = getattr(args, "password", None)
+    if pw == "-":
+        pw = getpass.getpass("Backup password: ")
+    b = Backup(p, password=pw, use_cache=not getattr(args, "no_cache", False))
+    if getattr(args, "remember", False) and b.encrypted:
+        remember_password(p, pw or os.environ.get("IPHONE_BACKUP_PASSWORD") or "")
+    return b
+
+
+def cmd_list(args):
+    found = discover()
+    if not found:
+        print("no backups found in:", *[f"  {r}" for r in config_roots()], sep="\n")
+        return
+    for p in found:
+        try:
+            meta = plistlib.loads((p / "Manifest.plist").read_bytes())
+            info = plistlib.loads((p / "Info.plist").read_bytes())
+            enc = "encrypted" if meta.get("IsEncrypted") else "plain"
+            d = meta.get("Date")
+            when = d.strftime("%Y-%m-%d %H:%M") if hasattr(d, "strftime") else "?"
+            size = sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+            print(f"{p}\n    {info.get('Display Name','?')}  iOS {info.get('Product Version','?')}"
+                  f"  {when}  {enc}  {human(size)}")
+        except Exception as e:
+            print(f"{p}\n    unreadable ({e})")
+
+
+def cmd_info(args):
+    b = pick_backup(args)
+    n_files = b.con.execute("SELECT COUNT(*) FROM Files WHERE flags=1").fetchone()[0]
+    n_dom = b.con.execute("SELECT COUNT(DISTINCT domain) FROM Files").fetchone()[0]
+    print(f"path      {b.path}")
+    print(f"device    {b.device}")
+    print(f"iOS       {b.ios}")
+    print(f"date      {b.when}")
+    print(f"encrypted {'yes' if b.encrypted else 'no'}"
+          + (f"  ({len(b.class_keys)} class keys unlocked)" if b.encrypted else ""))
+    print(f"contents  {n_files} files across {n_dom} domains")
+    for k in ("Serial Number", "Phone Number", "IMEI", "Product Type", "Unique Identifier"):
+        if k in b.info:
+            print(f"{k.lower().replace(' ', '_'):9} {b.info[k]}")
+
+
+def cmd_domains(args):
+    b = pick_backup(args)
+    rows = b.con.execute(
+        "SELECT domain, COUNT(*) n FROM Files WHERE flags=1 GROUP BY domain ORDER BY n DESC")
+    total = 0
+    for r in rows:
+        if args.filter and args.filter.lower() not in r["domain"].lower():
+            continue
+        print(f"{r['n']:>7}  {r['domain']}")
+        total += r["n"]
+    print(f"{total:>7}  TOTAL")
+
+
+def cmd_ls(args):
+    ls_backup(pick_backup(args), args.path)
+
+
+def ls_backup(b, path):
+    for name, is_dir, e in b.children(path):
+        print(f"{'':>9}  {name}/" if is_dir else f"{human(e.size):>9}  {name}")
+
+
+def cmd_find(args):
+    b = pick_backup(args)
+    n = 0
+    for e in b.query(pattern=args.pattern, domain=args.domain, limit=args.limit):
+        ts = datetime.fromtimestamp(e.mtime, timezone.utc).strftime("%Y-%m-%d") if e.mtime else "-"
+        print(f"{human(e.size):>9}  {ts}  {e.path}")
+        n += 1
+    print(f"-- {n} match(es)", file=sys.stderr)
+
+
+def cmd_cat(args):
+    b = pick_backup(args)
+    e = b.get(args.path) or die(f"not found: {args.path}")
+    sys.stdout.buffer.write(b.read(e))
+
+
+def cmd_get(args):
+    b = pick_backup(args)
+    out = Path(args.out).expanduser()
+    e = b.get(args.path)
+    if e and not e.is_dir:
+        dest = out / Path(e.rel).name if out.is_dir() or args.out.endswith("/") else out
+        b.extract_to(e, dest)
+        print(f"{dest}  ({human(e.size)})")
+        return
+    # treat as a subtree / glob
+    prefix = args.path.strip("/")
+    dom, _, sub = prefix.partition("/")
+    n, total = 0, 0
+    for e in b.query(domain=dom if "*" not in dom else None):
+        if sub and not (e.rel == sub or e.rel.startswith(sub + "/")):
+            continue
+        if "*" in prefix and not fnmatch.fnmatch(e.path, prefix):
+            continue
+        dest = out / e.domain / e.rel
+        b.extract_to(e, dest)
+        n += 1
+        total += e.size
+        if n % 200 == 0:
+            print(f"  ... {n} files", file=sys.stderr)
+    if n == 0:
+        die(f"nothing matched: {args.path}")
+    print(f"extracted {n} files ({human(total)}) to {out}")
+
+
+def cmd_export(args):
+    b = pick_backup(args)
+    out = Path(args.out).expanduser()
+    n, total = 0, 0
+    for e in b.query(domain=args.domain):
+        b.extract_to(e, out / e.domain / e.rel)
+        n += 1
+        total += e.size
+        if n % 500 == 0:
+            print(f"  ... {n} files, {human(total)}", file=sys.stderr)
+    print(f"exported {n} files ({human(total)}) to {out}")
+
+
+def cmd_photos(args):
+    b = pick_backup(args)
+    out = Path(args.out).expanduser()
+    n, total = 0, 0
+    for e in b.query(domain="CameraRollDomain"):
+        if not e.rel.startswith("Media/"):
+            continue
+        rel = e.rel[len("Media/"):]
+        if args.flat:
+            dest = out / Path(rel).name
+        else:
+            dest = out / rel
+        b.extract_to(e, dest)
+        n += 1
+        total += e.size
+        if n % 200 == 0:
+            print(f"  ... {n} files, {human(total)}", file=sys.stderr)
+    print(f"{n} photo/video files ({human(total)}) -> {out}")
+
+
+def _tempdb(b, path):
+    e = b.get(path) or die(f"not in this backup: {path}")
+    tmp = Path(tempfile.mkdtemp(prefix="iphone-db-")) / Path(e.rel).name
+    b.extract_to(e, tmp)
+    for suffix in ("-wal", "-shm"):
+        side = b.get(path + suffix)
+        if side:
+            b.extract_to(side, tmp.with_name(tmp.name + suffix))
+    return tmp
+
+
+def cmd_db(args):
+    b = pick_backup(args)
+    tmp = _tempdb(b, args.path)
+    print(f"decrypted -> {tmp}", file=sys.stderr)
+    if args.sql:
+        con = sqlite3.connect(tmp)
+        for row in con.execute(args.sql):
+            print("|".join("" if v is None else str(v) for v in row))
+    elif shutil.which("sqlite3"):
+        subprocess.call(["sqlite3", str(tmp)])
+    else:
+        print(tmp)
+
+
+def cmd_sms(args):
+    b = pick_backup(args)
+    tmp = _tempdb(b, "HomeDomain/Library/SMS/sms.db")
+    con = sqlite3.connect(f"file:{tmp}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    sql = """
+      SELECT m.date, m.is_from_me, m.text, m.attributedBody, h.id AS who, c.display_name AS chat
+      FROM message m
+      LEFT JOIN handle h ON m.handle_id = h.ROWID
+      LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+      LEFT JOIN chat c ON c.ROWID = cmj.chat_id
+      WHERE (m.text IS NOT NULL OR m.attributedBody IS NOT NULL)
+    """
+    params = []
+    if args.who:
+        sql += " AND (h.id LIKE ? OR c.display_name LIKE ?)"
+        params += [f"%{args.who}%"] * 2
+    if args.search:
+        sql += " AND m.text LIKE ?"
+        params.append(f"%{args.search}%")
+    sql += " ORDER BY m.date DESC LIMIT ?"
+    params.append(args.limit)
+    rows = list(con.execute(sql, params))
+    out = open(args.out, "w") if args.out else sys.stdout
+    for r in reversed(rows):
+        ts = r["date"]
+        secs = ts / 1e9 if ts and ts > 1e12 else ts or 0
+        when = datetime.fromtimestamp(secs + APPLE_EPOCH).strftime("%Y-%m-%d %H:%M")
+        who = "me" if r["is_from_me"] else (r["who"] or r["chat"] or "?")
+        body = r["text"] or attributed_text(r["attributedBody"])
+        if not body:
+            continue
+        print(f"[{when}] {who}: {body}", file=out)
+    if args.out:
+        out.close()
+        print(f"{len(rows)} messages -> {args.out}")
+
+
+def cmd_apps(args):
+    b = pick_backup(args)
+    rows = b.con.execute("""
+        SELECT domain, COUNT(*) n FROM Files
+        WHERE flags=1 AND domain LIKE 'AppDomain%'
+        GROUP BY domain ORDER BY domain""")
+    for r in rows:
+        print(f"{r['n']:>6}  {r['domain']}")
+
+
+def cmd_shell(args):
+    import cmd as cmdlib
+
+    b = pick_backup(args)
+
+    class Sh(cmdlib.Cmd):
+        prompt_base = "/"
+        cwd = ""
+
+        @property
+        def prompt(self):
+            return f"\033[36m{self.cwd or '/'}\033[0m > "
+
+        def do_ls(self, line):
+            try:
+                ls_backup(b, line.strip() or self.cwd)
+            except Exception as e:
+                print(f"error: {e}")
+
+        def do_cd(self, line):
+            t = line.strip()
+            if t in ("", "/"):
+                self.cwd = ""
+            elif t == "..":
+                self.cwd = "/".join(self.cwd.strip("/").split("/")[:-1])
+            else:
+                self.cwd = (self.cwd.rstrip("/") + "/" + t).strip("/") if self.cwd else t.strip("/")
+
+        def do_find(self, line):
+            for e in b.query(pattern=line.strip() or "*", limit=500):
+                print(f"{human(e.size):>9}  {e.path}")
+
+        def _abs(self, p):
+            import posixpath
+            joined = p if p.startswith("/") or not self.cwd else f"{self.cwd}/{p}"
+            return posixpath.normpath(joined).lstrip("/")
+
+        def do_get(self, line):
+            parts = line.split()
+            if not parts:
+                print("usage: get <path> [dest]")
+                return
+            e = b.get(self._abs(parts[0]).lstrip("/"))
+            if not e:
+                print("not found")
+                return
+            dest = Path(parts[1]).expanduser() if len(parts) > 1 else Path.cwd() / Path(e.rel).name
+            b.extract_to(e, dest)
+            print(f"-> {dest} ({human(e.size)})")
+
+        def do_cat(self, line):
+            e = b.get(self._abs(line.strip()).lstrip("/"))
+            if not e:
+                print("not found")
+                return
+            data = b.read(e)[:4000]
+            try:
+                print(data.decode("utf-8"))
+            except UnicodeDecodeError:
+                print(data[:512].hex(" "))
+
+        def do_pwd(self, line):
+            print("/" + self.cwd)
+
+        def do_exit(self, line):
+            return True
+        do_quit = do_EOF = do_exit
+
+    print(f"{b.device}  {b.when}  {'encrypted' if b.encrypted else 'plain'}")
+    print("commands: ls, cd, find <glob>, cat <f>, get <f> [dest], pwd, exit")
+    Sh().cmdloop()
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="iphone-explore",
+                                 description="browse and extract an iPhone backup")
+    ap.add_argument("-b", "--backup", help="backup directory (default: newest found)")
+    ap.add_argument("-p", "--password", help="backup password ('-' to prompt)")
+    ap.add_argument("--remember", action="store_true", help="save password in the keyring")
+    ap.add_argument("--no-cache", action="store_true", help="don't cache the decrypted manifest")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("list", help="list backups found on this machine").set_defaults(fn=cmd_list)
+    sub.add_parser("info", help="show device / backup details").set_defaults(fn=cmd_info)
+    p = sub.add_parser("domains", help="list domains and file counts")
+    p.add_argument("filter", nargs="?")
+    p.set_defaults(fn=cmd_domains)
+    p = sub.add_parser("ls", help="list a virtual directory")
+    p.add_argument("path", nargs="?", default="")
+    p.set_defaults(fn=cmd_ls)
+    p = sub.add_parser("find", help="search by name/glob/substring")
+    p.add_argument("pattern")
+    p.add_argument("-d", "--domain")
+    p.add_argument("-n", "--limit", type=int)
+    p.set_defaults(fn=cmd_find)
+    p = sub.add_parser("cat", help="write one file to stdout")
+    p.add_argument("path")
+    p.set_defaults(fn=cmd_cat)
+    p = sub.add_parser("get", help="extract a file, subtree or glob")
+    p.add_argument("path")
+    p.add_argument("out", nargs="?", default=".")
+    p.set_defaults(fn=cmd_get)
+    p = sub.add_parser("export", help="extract everything (or one domain)")
+    p.add_argument("-d", "--domain")
+    p.add_argument("-o", "--out", default="./iphone-export")
+    p.set_defaults(fn=cmd_export)
+    p = sub.add_parser("photos", help="export the camera roll")
+    p.add_argument("-o", "--out", default="./iphone-photos")
+    p.add_argument("--flat", action="store_true", help="no year/month folders")
+    p.set_defaults(fn=cmd_photos)
+    p = sub.add_parser("db", help="decrypt a sqlite db and open it in sqlite3")
+    p.add_argument("path")
+    p.add_argument("--sql", help="run this query instead of opening a shell")
+    p.set_defaults(fn=cmd_db)
+    p = sub.add_parser("sms", help="dump readable iMessage/SMS history")
+    p.add_argument("-w", "--who", help="filter by contact / chat name")
+    p.add_argument("-s", "--search", help="filter by message text")
+    p.add_argument("-n", "--limit", type=int, default=200)
+    p.add_argument("-o", "--out")
+    p.set_defaults(fn=cmd_sms)
+    sub.add_parser("apps", help="list app domains in the backup").set_defaults(fn=cmd_apps)
+    sub.add_parser("shell", help="interactive browser").set_defaults(fn=cmd_shell)
+
+    args = ap.parse_args()
+    try:
+        args.fn(args)
+    except BackupError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(1)
+    except BrokenPipeError:
+        pass
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

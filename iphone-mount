@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# iphone-mount - mount a connected iPhone's filesystem with ifuse.
+set -uo pipefail
+MNT="${IPHONE_MOUNT:-$HOME/mnt/iphone}"
+die() { printf '\033[31merror: %s\033[0m\n' "$*" >&2; exit 1; }
+
+case "${1:-media}" in
+  help|-h|--help) ;;
+  *) command -v ifuse >/dev/null || die "ifuse not installed - run: sudo pacman -S ifuse" ;;
+esac
+
+case "${1:-media}" in
+  media)
+    mkdir -p "$MNT"
+    mountpoint -q "$MNT" && { echo "already mounted at $MNT"; exit 0; }
+    ifuse "$MNT" || die "mount failed - unlock the phone and tap Trust"
+    echo "iPhone media (DCIM, recordings, books) mounted at $MNT"
+    command -v xdg-open >/dev/null && xdg-open "$MNT" >/dev/null 2>&1 &
+    ;;
+  apps)
+    ifuse --list-apps
+    ;;
+  app)
+    [ -n "${2:-}" ] || die "usage: iphone-mount app <bundle.id>   (see: iphone-mount apps)"
+    d="$MNT-$2"; mkdir -p "$d"
+    ifuse --documents "$2" "$d" || die "mount failed (app may not share documents)"
+    echo "$2 documents mounted at $d"
+    ;;
+  crash)
+    d="$MNT-crash"; mkdir -p "$d"; ifuse --crash-reports "$d" && echo "crash reports at $d"
+    ;;
+  umount|unmount)
+    for d in "$MNT" "$MNT"-*; do
+      mountpoint -q "$d" 2>/dev/null && fusermount3 -u "$d" 2>/dev/null || fusermount -u "$d" 2>/dev/null
+    done
+    echo "unmounted"
+    ;;
+  *)
+    cat <<USAGE
+iphone-mount - browse a connected iPhone live (no backup needed)
+
+  media            mount DCIM / photos / recordings at $MNT
+  apps             list apps that expose a Documents folder
+  app <bundle.id>  mount that app's Documents folder
+  crash            mount crash reports
+  umount           unmount everything
+USAGE
+    ;;
+esac
