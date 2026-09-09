@@ -11,6 +11,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import time
 import plistlib
 from datetime import datetime
 from pathlib import Path
@@ -128,6 +129,9 @@ class Proc(QThread):
                     text = chunk.decode("utf-8", "replace").strip()
                     if text:
                         self.line.emit(text)
+                        # idevicebackup2's only percentage is its per-batch
+                        # transfer bar, which restarts for every batch - it is
+                        # NOT overall progress, so it never drives the main bar.
                         for tok in text.replace("(", " ").split():
                             if tok.endswith("%") and tok[:-1].isdigit():
                                 self.pct.emit(int(tok[:-1]))
@@ -201,6 +205,12 @@ class Main(QMainWindow):
         self.proc = None
         self.job = None
         self.dev = {}
+        self._free_at_start = None
+        self._dest = None
+        self._expected = 0
+        self._t0 = 0.0
+        self.progress_timer = QTimer(self)
+        self.progress_timer.timeout.connect(self.tick_progress)
 
         tabs = QTabWidget()
         tabs.addTab(self.build_device_tab(), "Device && backup")
@@ -377,6 +387,73 @@ class Main(QMainWindow):
         from PySide6.QtWidgets import QInputDialog
         return QInputDialog.getText(self, title, title + ":", QLineEdit.Password)
 
+    def device_used_bytes(self):
+        """How much data is on the phone, per the disk_usage domain.
+
+        AmountDataAvailable is the free space that matches reality;
+        TotalDataAvailable can be wildly optimistic, so it is not used here.
+        """
+        if not self.dev.get("udids"):
+            return 0
+        out = sh(["ideviceinfo", "-u", self.dev["udids"][0], "-q",
+                  "com.apple.disk_usage"], 8)
+        vals = {}
+        for line in out.splitlines():
+            k, _, v = line.partition(": ")
+            if v.strip().isdigit():
+                vals[k] = int(v.strip())
+        cap, avail = vals.get("TotalDataCapacity", 0), vals.get("AmountDataAvailable", 0)
+        return cap - avail if cap and avail and cap > avail else 0
+
+    def start_progress_tracking(self, dest, expected):
+        """Track free space on the target volume; that delta is the backup."""
+        try:
+            st = os.statvfs(dest)
+            self._free_at_start = st.f_bavail * st.f_frsize
+        except OSError:
+            self._free_at_start = None
+        self._dest = dest
+        self._expected = expected
+        self._t0 = time.monotonic()
+        self.bar.setRange(0, 100 if expected else 0)   # 0,0 = busy indicator
+        self.progress_timer.start(3000)
+        self.tick_progress()
+
+    def tick_progress(self):
+        if self._free_at_start is None:
+            return
+        try:
+            st = os.statvfs(self._dest)
+        except OSError:
+            return
+        written = max(0, self._free_at_start - st.f_bavail * st.f_frsize)
+        mins = max((time.monotonic() - self._t0) / 60, 0.01)
+        rate = written / mins
+        rate = written / mins                      # bytes per minute
+        parts = []
+        if self._expected:
+            pct = min(99, int(written * 100 / self._expected))
+            self.bar.setValue(pct)
+            parts.append(f"{human(written)} of about {human(self._expected)}")
+        else:
+            parts.append(f"{human(written)} written")
+        if rate > 0:
+            parts.append(f"{human(rate)}/min")
+            if self._expected:
+                left_min = (self._expected - written) / rate
+                if left_min >= 1:
+                    left = (f"~{int(left_min)} min left" if left_min < 90 else
+                            f"~{left_min / 60:.1f} h left")
+                    parts.append(left)
+        text = "  ·  ".join(parts)
+        self.bar.setFormat(f"%p%  —  {text}" if self._expected else text)
+
+    def stop_progress_tracking(self, ok):
+        self.progress_timer.stop()
+        self.bar.setRange(0, 100)
+        self.bar.setValue(100 if ok else self.bar.value())
+        self.bar.setFormat("%p%")
+
     def do_backup(self):
         dest = Path(self.dir_edit.text()).expanduser()
         dest.mkdir(parents=True, exist_ok=True)
@@ -388,8 +465,10 @@ class Main(QMainWindow):
         self.bar.setValue(0)
         self.log.clear()
         self.status.showMessage("Backing up — keep the phone unlocked and connected")
+        expected = self.device_used_bytes() if self.full_cb.isChecked() else 0
+        self.start_progress_tracking(str(dest), expected)
         self.run_proc(argv, on_done=lambda rc: (
-            self.bar.setValue(100 if rc == 0 else self.bar.value()),
+            self.stop_progress_tracking(rc == 0),
             self.refresh_backups(),
             self.status.showMessage("Backup finished" if rc == 0 else "Backup failed", 8000)))
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Fix the backup progress bar sweeping 0-100 repeatedly. `idevicebackup2`'s
+  only percentage output is its per-batch file-transfer bar, which restarts for
+  every batch, so it was never overall progress. The bar now tracks bytes
+  actually written to the destination volume against the data in use on the
+  phone (`TotalDataCapacity` minus `AmountDataAvailable` — `TotalDataAvailable`
+  reports a misleading figure), and shows written/total, throughput and an ETA.
+  Incremental backups, where the total is unknowable up front, show a busy
+  indicator with bytes written and rate instead.
+
 ## 1.0.0 — 2026-09-10
 
 First release.
