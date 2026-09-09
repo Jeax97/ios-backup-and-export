@@ -12,7 +12,7 @@ optdepends=('ifuse: mount a connected iPhone live'
             'libsecret: remember the backup password in the keyring'
             'sqlite: open databases from the backup with iphone-explore db')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('3d17a618889bc0582701908ffcbe5fb944dc1aa8cce2ddca9a39e867d477b1bd')
 
 package() {
   make -C "$srcdir/$_repo-$pkgver" install PREFIX=/usr DESTDIR="$pkgdir"
