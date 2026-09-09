@@ -4,7 +4,8 @@ pkgver=1.0.0
 pkgrel=1
 pkgdesc="Back up an iPhone on Linux and browse the backups (GUI + CLI)"
 arch=('any')
-url="https://github.com/Jeax97/iphone-toolkit"
+_repo=ios-backup-and-export
+url="https://github.com/Jeax97/ios-backup-and-export"
 license=('MIT')
 depends=('python' 'python-cryptography' 'libimobiledevice' 'usbmuxd' 'pyside6')
 optdepends=('ifuse: mount a connected iPhone live'
@@ -14,7 +15,7 @@ source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
 package() {
-  make -C "$srcdir/$pkgname-$pkgver" install PREFIX=/usr DESTDIR="$pkgdir"
-  install -Dm644 "$srcdir/$pkgname-$pkgver/LICENSE" \
+  make -C "$srcdir/$_repo-$pkgver" install PREFIX=/usr DESTDIR="$pkgdir"
+  install -Dm644 "$srcdir/$_repo-$pkgver/LICENSE" \
     "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

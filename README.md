@@ -29,7 +29,7 @@ iTunes on Windows — **encrypted or not**.
 ### Arch / CachyOS / Manjaro
 
 Download `iphone-toolkit-1.0.0-1-any.pkg.tar.zst` from
-[Releases](https://github.com/Jeax97/iphone-toolkit/releases) and:
+[Releases](https://github.com/Jeax97/ios-backup-and-export/releases) and:
 
 ```bash
 sudo pacman -U iphone-toolkit-1.0.0-1-any.pkg.tar.zst
