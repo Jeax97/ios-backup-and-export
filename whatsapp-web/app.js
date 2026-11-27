@@ -137,9 +137,9 @@ function avatar(chat, cls = "avatar") {
   return el;
 }
 
-const fmtTime = t => new Date(t * 1000).toLocaleTimeString(LOCALE, { hour: "2-digit", minute: "2-digit" });
-function fmtDay(t) {
-  const d = new Date(t * 1000), now = new Date();
+const fmtTime = ts => new Date(ts * 1000).toLocaleTimeString(LOCALE, { hour: "2-digit", minute: "2-digit" });
+function fmtDay(ts) {
+  const d = new Date(ts * 1000), now = new Date();
   const days = Math.round((new Date(now.toDateString()) - new Date(d.toDateString())) / 864e5);
   if (days === 0) return t("today");
   if (days === 1) return t("yesterday");
@@ -148,18 +148,18 @@ function fmtDay(t) {
   const s = d.toLocaleDateString(LOCALE, o);
   return s[0].toUpperCase() + s.slice(1);
 }
-function fmtListDate(t) {
-  if (!t) return "";
-  const d = new Date(t * 1000), now = new Date();
+function fmtListDate(ts) {
+  if (!ts) return "";
+  const d = new Date(ts * 1000), now = new Date();
   const days = Math.round((new Date(now.toDateString()) - new Date(d.toDateString())) / 864e5);
-  if (days === 0) return fmtTime(t);
+  if (days === 0) return fmtTime(ts);
   if (days === 1) return t("yesterday");
   if (days < 7) return d.toLocaleDateString(LOCALE, { weekday: "short" });
   return d.toLocaleDateString(LOCALE, { day: "2-digit", month: "2-digit", year: "2-digit" });
 }
 const fmtSize = n => !n ? "" : n < 1024 ? `${n} B` : n < 1 << 20 ? `${(n / 1024).toFixed(0)} KB` : `${(n / 1048576).toFixed(1)} MB`;
 const fmtDur = s => !s ? "" : `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}`;
-const dayKey = t => t ? new Date(t * 1000).toDateString() : "";
+const dayKey = ts => ts ? new Date(ts * 1000).toDateString() : "";
 
 // WhatsApp-style formatting on top of escaped text
 function richText(raw, highlight) {
@@ -369,10 +369,10 @@ function hitRow(m, q, showChat) {
 
 function setFilter(f) {
   S.filter = f;
-  document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.f === f));
+  document.querySelectorAll(".tab").forEach(tab => tab.classList.toggle("active", tab.dataset.f === f));
   renderChats();
 }
-document.querySelectorAll(".tab").forEach(t => t.onclick = () => setFilter(t.dataset.f));
+document.querySelectorAll(".tab").forEach(tab => tab.onclick = () => setFilter(tab.dataset.f));
 $("#filter").addEventListener("input", renderChats);
 
 // ---------------------------------------------------------------- conversation
@@ -461,8 +461,8 @@ function missing(label, m) {
 
 function renderMedia(m, bubble) {
   const md = m.media || {};
-  const t = m.type;
-  if (t === "image" || (t === "link" && false)) {
+  const kind = m.type;
+  if (kind === "image" || (kind === "link" && false)) {
     if (!md.has) return missing(t("photoMissing"), m);
     const a = h("div", { class: "media" });
     const img = new Image();
@@ -474,17 +474,17 @@ function renderMedia(m, bubble) {
     a.append(img);
     return a;
   }
-  if (t === "video" || t === "gif") {
-    if (!md.has) return missing(t === "gif" ? t("gifMissing") : t("videoMissing"), m);
+  if (kind === "video" || kind === "gif") {
+    if (!md.has) return missing(kind === "gif" ? t("gifMissing") : t("videoMissing"), m);
     const a = h("div", { class: "media" });
     const v = h("video", { controls: "", preload: "none", playsinline: "", src: mediaUrl(m),
       poster: md.thumb ? mediaUrl(m, true) : null });
-    if (t === "gif") { v.loop = true; v.muted = true; v.removeAttribute("controls"); v.onclick = () => v.paused ? v.play() : v.pause(); v.preload = "auto"; v.autoplay = true; }
+    if (kind === "gif") { v.loop = true; v.muted = true; v.removeAttribute("controls"); v.onclick = () => v.paused ? v.play() : v.pause(); v.preload = "auto"; v.autoplay = true; }
     v.onerror = () => a.replaceWith(missing(t("videoMissing"), m));
     a.append(v);
     return a;
   }
-  if (t === "audio") {
+  if (kind === "audio") {
     if (!md.has) return h("div", { class: "muted" }, t("audioMissing"));
     const wrap = h("div");
     const au = h("audio", { controls: "", preload: "none", src: mediaUrl(m) });
@@ -493,7 +493,7 @@ function renderMedia(m, bubble) {
     if (md.dur) wrap.append(h("div", { class: "muted small" }, `🎤 ${fmtDur(md.dur)}`));
     return wrap;
   }
-  if (t === "sticker") {
+  if (kind === "sticker") {
     bubble.classList.add("bare");
     const a = h("div", { class: "media sticker" });
     if (!md.has) return h("div", { class: "muted" }, t("sticker"));
@@ -505,7 +505,7 @@ function renderMedia(m, bubble) {
     a.append(img);
     return a;
   }
-  if (t === "document") {
+  if (kind === "document") {
     const name = md.title || md.name || t("document");
     const ext = (md.name || name).split(".").pop().slice(0, 4);
     const el = h(md.has ? "a" : "div", { class: "doc", href: md.has ? mediaUrl(m) : null, target: md.has ? "_blank" : null, rel: "noopener" });
@@ -513,13 +513,13 @@ function renderMedia(m, bubble) {
       <div class="muted small">${md.has ? fmtSize(md.size) || t("openDoc") : t("notInBackup")}</div></span>`;
     return el;
   }
-  if (t === "location") {
+  if (kind === "location") {
     const lat = md.lat, lon = md.lon;
     const el = h("a", { class: "loc", href: `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=16/${lat}/${lon}`, target: "_blank", rel: "noopener noreferrer" });
     el.innerHTML = `📍 <b>${esc(md.title || t("location"))}</b><div class="muted small">${(+lat).toFixed(5)}, ${(+lon).toFixed(5)} · ${t("openMap")}</div>`;
     return el;
   }
-  if (t === "contact") {
+  if (kind === "contact") {
     const name = md.vname || (md.vcard || "").match(/FN:(.*)/)?.[1] || t("contact");
     const tel = (md.vcard || "").match(/TEL[^:]*:(.*)/)?.[1] || "";
     const el = h("div", { class: "vcard" });

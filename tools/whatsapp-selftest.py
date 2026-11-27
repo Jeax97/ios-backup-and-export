@@ -185,6 +185,27 @@ try:
     c2 = get(f"/api/chats?b={bid}&a={a2}")
     check("second account readable", len(c2) == 1 and c2[0]["name"] == "Studio Dentistico", c2)
 
+    # the page itself, in Qt WebEngine (the GUI's engine): no JavaScript errors on any chat
+    try:
+        import PySide6.QtWebEngineCore  # noqa: F401
+        have_engine = True
+    except ImportError:
+        have_engine = False
+    if have_engine:
+        frags = [f"a={a1}"] + [f"a={a1}&c={c['id']}" for c in chats] + [f"a={a2}&c={c2[0]['id']}"]
+        for lang in ("it", "en"):
+            r = subprocess.run([sys.executable, ROOT / "tools/whatsapp-pagecheck.py",
+                                f"{base}/?t={token}", lang, *frags],
+                               capture_output=True, text=True, timeout=180)
+            try:
+                res = json.loads(r.stdout.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                res = {"errors": [r.stderr[-300:]], "missing": [], "lang": None}
+            check(f"page ({lang}) renders every chat without JavaScript errors",
+                  not res["errors"] and not res["missing"] and res["lang"] == lang, res)
+    else:
+        print("  skip page check (Qt WebEngine not installed)")
+
     try:
         get(f"/static/../walib.py", raw=True)
         check("no path traversal", False)
