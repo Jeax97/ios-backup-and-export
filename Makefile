@@ -10,7 +10,8 @@ APPDIR  := $(DESTDIR)$(PREFIX)/share/applications
 ICONDIR := $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps
 DOCDIR  := $(DESTDIR)$(PREFIX)/share/doc/$(NAME)
 
-SCRIPTS := iphone-backup iphone-explore iphone-gui iphone-mount
+SCRIPTS := iphone-backup iphone-explore iphone-gui iphone-mount iphone-whatsapp
+LIBS    := iphonelib.py walib.py waserver.py
 
 .PHONY: all install uninstall check dist clean screenshots
 
@@ -22,9 +23,10 @@ all:
 	@echo "make screenshots  regenerate docs/screenshot-*.png"
 
 install:
-	install -d $(BINDIR) $(LIBDIR) $(APPDIR) $(ICONDIR) $(DOCDIR)
+	install -d $(BINDIR) $(LIBDIR) $(LIBDIR)/whatsapp-web $(APPDIR) $(ICONDIR) $(DOCDIR)
 	install -m 755 $(SCRIPTS) $(BINDIR)/
-	install -m 644 iphonelib.py $(LIBDIR)/
+	install -m 644 $(LIBS) $(LIBDIR)/
+	install -m 644 whatsapp-web/* $(LIBDIR)/whatsapp-web/
 	install -m 644 iphone-toolkit.svg $(ICONDIR)/
 	install -m 644 iphone-backup.desktop $(APPDIR)/
 	install -m 644 README.md LICENSE $(DOCDIR)/
@@ -47,7 +49,7 @@ screenshots:
 
 dist: clean
 	install -d dist/$(NAME)-$(VERSION)
-	cp -r $(SCRIPTS) iphonelib.py iphone-toolkit.svg iphone-backup.desktop \
+	cp -r $(SCRIPTS) $(LIBS) whatsapp-web iphone-toolkit.svg iphone-backup.desktop \
 	      Makefile PKGBUILD README.md LICENSE CHANGELOG.md install.sh tools docs \
 	      dist/$(NAME)-$(VERSION)/
 	tar -C dist -czf dist/$(NAME)-$(VERSION).tar.gz $(NAME)-$(VERSION)

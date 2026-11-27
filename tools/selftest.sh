@@ -106,6 +106,36 @@ w.navigate('CameraRollDomain/Media/DCIM/100APPLE'); spin(300)
 assert w.table.rowCount() >= 9, 'file list did not populate'
 w.poll.stop(); w.poll.wait(1000)
 "
+  t "gui WhatsApp tab loads and wipes" env QT_QPA_PLATFORM=offscreen QTWEBENGINE_CHROMIUM_FLAGS=--disable-gpu python3 -c "
+import importlib.util, importlib.machinery, glob, os, time
+s = importlib.util.spec_from_loader('g', importlib.machinery.SourceFileLoader('g', 'iphone-gui'))
+g = importlib.util.module_from_spec(s); s.loader.exec_module(g)
+from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import QEventLoop
+app = QApplication([])
+for n in ('information','critical','warning'):
+    setattr(QMessageBox, n, staticmethod(lambda *a, **k: None))
+w = g.Main()
+w.backup = g.Backup(g.Path('$TMP/enc'), password='demo')
+w.load_whatsapp()
+end = time.time() + 30
+while w.wa_session is None and time.time() < end: app.processEvents(QEventLoop.AllEvents, 50)
+assert w.wa_session is not None, 'WhatsApp did not load'
+assert len(w.wa_session.accounts) == 2, 'expected two WhatsApp accounts'
+tmp = w.wa_session.tmp
+assert tmp.is_dir() and any(tmp.rglob('ChatStorage.sqlite')), 'no decrypted db'
+w.close_whatsapp()
+assert not tmp.exists(), 'decrypted data not wiped'
+w.poll.stop(); w.poll.wait(1000)
+"
+fi
+
+echo
+echo "whatsapp viewer"
+if python3 tools/whatsapp-selftest.py >"$TMP/wa.log" 2>&1; then
+  ok "iphone-whatsapp end-to-end ($(grep -c '^  ok' "$TMP/wa.log") checks)"
+else
+  bad "iphone-whatsapp end-to-end — see below"; grep -v '^  ok' "$TMP/wa.log"
 fi
 
 echo

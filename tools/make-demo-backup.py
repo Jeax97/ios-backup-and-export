@@ -300,12 +300,10 @@ def populate(b: BackupBuilder):
     b.add("HomeDomain", "Documents/notes/todo.txt",
           b"- renew passport\n- book the ferry\n- return library books\n")
 
-    b.add("AppDomain-net.whatsapp.WhatsApp", "Documents/ChatStorage.sqlite", small_db([
-        ("CREATE TABLE ZWAMESSAGE (Z_PK INTEGER, ZTEXT TEXT, ZISFROMME INTEGER)",
-         [(1, "see you there", 0), (2, "on my way", 1)])]))
-    b.add("AppDomain-net.whatsapp.WhatsApp",
-          "Message/Media/15550100@s.whatsapp.net/0/PHOTO-2026-09-05.jpg",
-          photo("Shared photo", 21, (900, 700)))
+    # WhatsApp, laid out the way the real app stores it (see whatsapp_demo.py)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import whatsapp_demo
+    whatsapp_demo.populate(b)
     b.add("AppDomain-com.apple.mobilenotes", "Documents/cache.plist",
           plistlib.dumps({"lastSync": datetime(2026, 9, 8, 7, 0)},
                          fmt=plistlib.FMT_BINARY))

@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""
+iphone-whatsapp - read the WhatsApp chats inside an iPhone backup, in your browser.
+
+Starts a small web server on 127.0.0.1 only, opens your browser on it, and
+decrypts the backup locally. Decrypted databases live in a private folder in
+RAM (/dev/shm) and are deleted when the program exits; nothing is cached.
+
+    iphone-whatsapp                      # pick a backup in the page
+    iphone-whatsapp -b ~/Backups/iPhone/00008140-...
+    iphone-whatsapp --port 8765 --no-browser
+"""
+
+import argparse
+import atexit
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import webbrowser
+from pathlib import Path
+
+# find the toolkit modules: next to this script (git checkout) or under <prefix>/lib
+_here = Path(__file__).resolve()
+for _p in (_here.parent, _here.parent.parent / "lib" / "iphone-toolkit",
+           Path("/usr/lib/iphone-toolkit"), Path("/usr/local/lib/iphone-toolkit"),
+           Path.home() / ".local/lib/iphone-toolkit"):
+    if (_p / "iphonelib.py").exists():
+        sys.path.insert(0, str(_p))
+        break
+
+from iphonelib import SECRET_ATTRS, BackupError, discover, remember_password  # noqa: E402
+from walib import Session, sweep_stale  # noqa: E402
+from waserver import Viewer, backup_info  # noqa: E402
+
+
+def stored_password(path: Path):
+    pw = os.environ.get("IPHONE_BACKUP_PASSWORD")
+    if pw:
+        return pw
+    if shutil.which("secret-tool"):
+        try:
+            r = subprocess.run(["secret-tool", "lookup", *SECRET_ATTRS, "backup", path.name],
+                               capture_output=True, text=True, timeout=15)
+            if r.returncode == 0 and r.stdout:
+                return r.stdout.rstrip("\n")
+        except Exception:
+            pass
+    return None
+
+
+def open_session(path, password, remember=False):
+    s = Session.open(path, password)
+    if remember and password:
+        remember_password(path, password)
+    return s
+
+
+def main():
+    ap = argparse.ArgumentParser(description="read the WhatsApp chats in an iPhone backup")
+    ap.add_argument("-b", "--backup", help="backup folder (default: look in ~/Backups/iPhone)")
+    ap.add_argument("--port", type=int, default=0, help="port (default: any free one)")
+    ap.add_argument("--no-browser", action="store_true", help="don't open a browser")
+    args = ap.parse_args()
+
+    sweep_stale()
+    paths = [Path(args.backup).expanduser()] if args.backup else discover()
+    viewer = Viewer([backup_info(p) for p in paths], on_unlock=open_session)
+    if not viewer.backups:
+        sys.exit("No iPhone backup found. Use -b <folder>.")
+
+    # Delete every decrypted file however we exit: Ctrl+C, closed terminal, kill.
+    atexit.register(viewer.close)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: sys.exit(0))
+
+    url = viewer.start(args.port)
+
+    for b in viewer.backups:            # unlock in the background with a saved password
+        pw = stored_password(Path(b["path"])) if b["encrypted"] else ""
+        if pw is not None:
+            def go(bid=b["id"], pw=pw):
+                try:
+                    viewer.unlock(bid, pw)
+                except BackupError:
+                    pass
+            threading.Thread(target=go, daemon=True).start()
+
+    print(f"WhatsApp viewer running at:\n\n  {url}\n\nCtrl+C to quit "
+          "(decrypted data is deleted on exit).", flush=True)
+    if not args.no_browser:
+        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+    try:
+        threading.Event().wait()
+    except KeyboardInterrupt:
+        print("\nclosed, temporary files deleted.")
+
+
+if __name__ == "__main__":
+    main()

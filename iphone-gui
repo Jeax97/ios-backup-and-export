@@ -43,6 +43,15 @@ from PySide6.QtWidgets import (  # noqa: E402
 
 from iphonelib import (APPLE_EPOCH, Backup, BackupError, attributed_text,  # noqa: E402
                        CONFIG, discover, human, is_backup, remember_password)
+import walib  # noqa: E402
+from waserver import Viewer, backup_info  # noqa: E402
+
+try:   # optional: show the WhatsApp viewer inside the window
+    from PySide6.QtCore import QUrl  # noqa: E402
+    from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile  # noqa: E402
+    from PySide6.QtWebEngineWidgets import QWebEngineView  # noqa: E402
+except ImportError:
+    QWebEngineView = None
 
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tiff", ".ico"}
 
@@ -201,6 +210,8 @@ class Main(QMainWindow):
         self.setWindowTitle("iPhone Backup")
         self.resize(1100, 740)
         self.backup = None          # unlocked iphonelib.Backup
+        self.wa_viewer = None       # waserver.Viewer, started on first use
+        self.wa_session = None      # walib.Session: decrypted WhatsApp dbs in RAM
         self.cur_path = ""
         self.proc = None
         self.job = None
@@ -216,6 +227,7 @@ class Main(QMainWindow):
         tabs.addTab(self.build_device_tab(), "Device && backup")
         tabs.addTab(self.build_explore_tab(), "Explore backup")
         tabs.addTab(self.build_messages_tab(), "Messages")
+        tabs.addTab(self.build_whatsapp_tab(), "WhatsApp")
         self.setCentralWidget(tabs)
         self.status = self.statusBar()
 
@@ -624,6 +636,7 @@ class Main(QMainWindow):
                 self.status.clearMessage()
                 QMessageBox.critical(self, "Could not open backup", err)
                 return
+            self.close_whatsapp()
             self.backup = res
             if self.remember_cb.isChecked() and res.encrypted and pw:
                 remember_password(Path(path), pw)
@@ -983,17 +996,114 @@ class Main(QMainWindow):
             Path(f).write_text(self.msgs.toHtml(), encoding="utf-8")
             self.status.showMessage(f"saved → {f}", 8000)
 
+    # ---------------- whatsapp tab ----------------
+    def build_whatsapp_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        row = QHBoxLayout()
+        self.wa_load_btn = QPushButton("Load WhatsApp chats")
+        self.wa_load_btn.clicked.connect(self.load_whatsapp)
+        self.wa_browser_btn = QPushButton("Open in browser")
+        self.wa_browser_btn.clicked.connect(self.whatsapp_in_browser)
+        self.wa_close_btn = QPushButton("Close and wipe")
+        self.wa_close_btn.setToolTip("Delete the decrypted chat databases from memory now")
+        self.wa_close_btn.clicked.connect(self.close_whatsapp)
+        for b in (self.wa_browser_btn, self.wa_close_btn):
+            b.setEnabled(False)
+        row.addWidget(self.wa_load_btn)
+        row.addWidget(self.wa_browser_btn)
+        row.addWidget(self.wa_close_btn)
+        row.addStretch(1)
+        v.addLayout(row)
+
+        self.wa_hint = QLabel(
+            "Open a backup in the Explore tab, then load its WhatsApp chats.\n"
+            "The chat databases are decrypted into memory only, and wiped when you "
+            "press Close and wipe, open another backup, or quit.")
+        self.wa_hint.setStyleSheet("color:#888")
+        self.wa_hint.setAlignment(Qt.AlignCenter)
+        self.wa_stack = QStackedWidget()
+        self.wa_stack.addWidget(self.wa_hint)
+        self.wa_view = None
+        if QWebEngineView is not None:
+            # off-the-record profile: no cookies, cache or history on disk
+            self.wa_profile = QWebEngineProfile(self)
+            self.wa_view = QWebEngineView()
+            self.wa_view.setPage(QWebEnginePage(self.wa_profile, self.wa_view))
+            self.wa_stack.addWidget(self.wa_view)
+        v.addWidget(self.wa_stack, 1)
+        return w
+
+    def load_whatsapp(self):
+        if not self.guard():
+            return
+        b = self.backup
+        self.wa_load_btn.setEnabled(False)
+
+        def work(report):
+            walib.sweep_stale()
+            report(5, "looking for WhatsApp…")
+            s = walib.Session(b)
+            s.prepare(lambda i, n, app: report(int(i / n * 90), f"decrypting {app} chats ({i}/{n})…"))
+            return s
+
+        def done(s, err):
+            self.wa_load_btn.setEnabled(True)
+            self.ex_bar.setValue(0)
+            if err:
+                QMessageBox.critical(self, "WhatsApp", err)
+                return
+            if not s.accounts:
+                s.close()
+                QMessageBox.information(self, "WhatsApp", "This backup has no WhatsApp chats.")
+                return
+            if self.wa_viewer is None:
+                self.wa_viewer = Viewer()
+                self.wa_viewer.start()
+            self.wa_viewer.add_session(backup_info(b.path), s)   # closes any previous one
+            self.wa_session = s
+            n = sum(a.info["messages"] for a in s.accounts)
+            self.status.showMessage(f"WhatsApp: {len(s.accounts)} account(s), {n:,} messages", 10000)
+            self.wa_browser_btn.setEnabled(True)
+            self.wa_close_btn.setEnabled(True)
+            if self.wa_view is not None:
+                self.wa_view.load(QUrl(self.wa_viewer.url))
+                self.wa_stack.setCurrentWidget(self.wa_view)
+            else:
+                self.whatsapp_in_browser()
+        self.run_job(work, done)
+
+    def whatsapp_in_browser(self):
+        if self.wa_viewer and self.wa_session:
+            import webbrowser
+            webbrowser.open(self.wa_viewer.url)
+
+    def close_whatsapp(self):
+        if self.wa_session is None:
+            return
+        if self.wa_view is not None:
+            self.wa_view.setUrl(QUrl("about:blank"))
+        self.wa_stack.setCurrentWidget(self.wa_hint)
+        self.wa_viewer.close()          # stops the server and wipes every session
+        self.wa_viewer = None
+        self.wa_session = None
+        self.wa_browser_btn.setEnabled(False)
+        self.wa_close_btn.setEnabled(False)
+        self.status.showMessage("WhatsApp closed, decrypted data deleted", 6000)
+
     def closeEvent(self, ev):
         self.poll.stop()
         self.poll.wait(1500)
         if self.proc:
             self.proc.cancel()
+        self.close_whatsapp()
         if self.backup:
             self.backup.cleanup()
         ev.accept()
 
 
 def main():
+    walib.sweep_stale()
     app = QApplication(sys.argv)
     app.setApplicationName("iPhone Backup")
     icon = Path(__file__).resolve().parent / "iphone-toolkit.svg"
@@ -1001,7 +1111,16 @@ def main():
         app.setWindowIcon(QIcon(str(icon)))
     w = Main()
     w.show()
-    sys.exit(app.exec())
+    # quit cleanly on SIGTERM/SIGHUP too, so decrypted WhatsApp data is wiped;
+    # the timer lets Python run its signal handlers while Qt owns the loop
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: app.quit())
+    tick = QTimer()
+    tick.timeout.connect(lambda: None)
+    tick.start(500)
+    rc = app.exec()
+    w.close_whatsapp()
+    sys.exit(rc)
 
 
 if __name__ == "__main__":

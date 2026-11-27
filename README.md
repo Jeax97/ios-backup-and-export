@@ -16,9 +16,10 @@ and your backup password never leaves your machine.
 
 | | |
 |---|---|
-| **`iphone-gui`** | The graphical app — device status, backups, file explorer, Messages reader |
+| **`iphone-gui`** | The graphical app — device status, backups, file explorer, Messages and WhatsApp readers |
 | `iphone-backup` | Command-line backups: pair, encrypt, full or incremental |
 | `iphone-explore` | Read a backup: browse, search, extract, export photos, dump SMS |
+| `iphone-whatsapp` | Read the WhatsApp chats in a backup, in your browser |
 | `iphone-mount`  | Mount a connected phone live (camera roll, app documents) via ifuse |
 
 Reads any iTunes-format backup — made by this tool, by Finder on macOS, or by
@@ -60,7 +61,9 @@ You'll also need the dependencies:
 | Debian/Ubuntu | `sudo apt install libimobiledevice-utils usbmuxd python3-cryptography python3-pyside6 ifuse` |
 | Fedora | `sudo dnf install libimobiledevice-utils usbmuxd python3-cryptography python3-pyside6 ifuse` |
 
-`pyside6` is only needed for the GUI; `ifuse` only for `iphone-mount`. The
+`pyside6` is only needed for the GUI; `ifuse` only for `iphone-mount`;
+`qt6-webengine` (Debian/Ubuntu: `python3-pyside6.qtwebenginewidgets`) only to show
+WhatsApp chats inside the GUI instead of in your browser. The
 command-line tools need nothing but Python and `cryptography`.
 
 ## First backup
@@ -132,6 +135,44 @@ iphone-explore sms -w "Weekend trip" -n 100
 iphone-explore sms -s "invoice" -o messages.txt
 ```
 
+## WhatsApp
+
+Open a backup in the **Explore backup** tab, switch to **WhatsApp** and press
+**Load WhatsApp chats**. No second password: it reuses the backup you already
+unlocked.
+
+- Every chat, with profile photos, archived chats and a search across all
+  message text and photo captions — click a hit to jump to it
+- Photos, videos, voice notes, stickers, documents, locations, contacts,
+  calls, view-once media, video notes and disappearing-message changes
+- Group messages show who wrote them, from WhatsApp's own address book
+- Several WhatsApp accounts on one phone, and WhatsApp Business
+- Endless scrolling, even in chats with hundreds of thousands of messages
+- English or Italian, following your system language
+
+From a terminal, the same viewer opens in your browser:
+
+```bash
+iphone-whatsapp                  # pick the backup and type the password in the page
+iphone-whatsapp -b ~/Backups/iPhone/00008140-…
+```
+
+**Nothing decrypted is kept.** The chat databases are decrypted into a private
+folder in memory (`/dev/shm`, mode `700`) that is deleted when you press
+*Close and wipe*, open another backup, or quit — Ctrl+C, closing the terminal
+and `kill` included. A folder left by a crash is removed on the next start,
+and `/dev/shm` is empty after a reboot anyway. Photos, videos and audio are
+decrypted on the fly and served with `no-store`, so not even the browser
+cache keeps a copy; inside the GUI the page runs in an off-the-record profile.
+The server listens on `127.0.0.1` only and refuses any request without the
+random token generated at each start.
+
+Media the phone never downloaded isn't in the backup either; it shows as
+"not in the backup", with its thumbnail when there is one. WhatsApp's database
+format is undocumented and changes between versions: the viewer checks which
+columns exist rather than assuming them, but rare message kinds may appear as
+"event type N".
+
 ## Live phone, no backup
 
 ```bash
@@ -194,7 +235,7 @@ No iPhone required — the test suite generates a real, correctly-encrypted
 backup and runs everything against it:
 
 ```bash
-make check                                    # 28 checks
+make check                                    # 30 checks, incl. 56 for WhatsApp
 python3 tools/make-demo-backup.py /tmp/demo   # a backup to play with
 make screenshots                              # regenerate the ones above
 ```

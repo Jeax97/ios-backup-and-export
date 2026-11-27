@@ -10,7 +10,8 @@ license=('MIT')
 depends=('python' 'python-cryptography' 'libimobiledevice' 'usbmuxd' 'pyside6')
 optdepends=('ifuse: mount a connected iPhone live'
             'libsecret: remember the backup password in the keyring'
-            'sqlite: open databases from the backup with iphone-explore db')
+            'sqlite: open databases from the backup with iphone-explore db'
+            'qt6-webengine: show WhatsApp chats inside iphone-gui instead of the browser')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('3d17a618889bc0582701908ffcbe5fb944dc1aa8cce2ddca9a39e867d477b1bd')
 
